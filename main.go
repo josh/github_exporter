@@ -772,8 +772,15 @@ var workflowConclusions = []string{"action_required", "cancelled", "failure", "n
 	"skipped", "stale", "startup_failure", "success", "timed_out"}
 
 type repoState struct {
-	branch string
-	known  map[int64]*github.WorkflowRun
+	fullName string
+	branch   string
+	known    map[int64]*github.WorkflowRun
+	names    map[string]bool
+}
+
+func deleteWorkflowSeries(labels prometheus.Labels) {
+	workflowRunNumber.DeletePartialMatch(labels)
+	workflowRunState.DeletePartialMatch(labels)
 }
 
 // workflowRunTracker remembers the newest run seen per workflow so a stale
@@ -783,13 +790,26 @@ type workflowRunTracker map[int64]*repoState
 func (t workflowRunTracker) update(ctx context.Context, client *github.Client, repos []*github.Repository) error {
 	var g errgroup.Group
 
+	active := make(map[int64]bool, len(repos))
 	for _, repo := range repos {
-		if repo.GetArchived() {
+		if !repo.GetArchived() {
+			active[repo.GetID()] = true
+		}
+	}
+	for id, s := range t {
+		if !active[id] {
+			deleteWorkflowSeries(prometheus.Labels{"github_repo": s.fullName})
+			delete(t, id)
+		}
+	}
+
+	for _, repo := range repos {
+		if !active[repo.GetID()] {
 			continue
 		}
 		s := t[repo.GetID()]
 		if s == nil {
-			s = &repoState{known: map[int64]*github.WorkflowRun{}}
+			s = &repoState{fullName: repo.GetFullName(), known: map[int64]*github.WorkflowRun{}}
 			t[repo.GetID()] = s
 		}
 		g.Go(func() error {
@@ -807,12 +827,12 @@ func (s *repoState) update(ctx context.Context, client *github.Client, repo *git
 	owner, repoName := repo.GetOwner().GetLogin(), repo.GetName()
 	fullName, branch := repo.GetFullName(), repo.GetDefaultBranch()
 
-	if s.branch != "" && s.branch != branch {
-		workflowRunNumber.DeletePartialMatch(prometheus.Labels{"github_repo": fullName})
-		workflowRunState.DeletePartialMatch(prometheus.Labels{"github_repo": fullName})
+	if s.fullName != fullName || (s.branch != "" && s.branch != branch) {
+		deleteWorkflowSeries(prometheus.Labels{"github_repo": s.fullName})
 		s.known = map[int64]*github.WorkflowRun{}
+		s.names = nil
 	}
-	s.branch = branch
+	s.fullName, s.branch = fullName, branch
 
 	// Filtering by status server-side returned staler listings than filtering here.
 	runs, _, err := client.Actions.ListRepositoryWorkflowRuns(ctx, owner, repoName, &github.ListWorkflowRunsOptions{
@@ -842,11 +862,15 @@ func (s *repoState) update(ctx context.Context, client *github.Client, repo *git
 		return err
 	}
 
+	listed := make(map[int64]bool, len(workflows.Workflows))
+	names := map[string]bool{}
 	for _, workflow := range workflows.Workflows {
+		listed[workflow.GetID()] = true
 		latestRun, ok := s.known[workflow.GetID()]
 		if !ok {
 			continue
 		}
+		names[workflow.GetName()] = true
 		workflowRunNumber.With(prometheus.Labels{
 			"github_repo":   fullName,
 			"workflow_name": workflow.GetName(),
@@ -864,6 +888,18 @@ func (s *repoState) update(ctx context.Context, client *github.Client, repo *git
 			}).Set(value)
 		}
 	}
+
+	for id := range s.known {
+		if !listed[id] {
+			delete(s.known, id)
+		}
+	}
+	for name := range s.names {
+		if !names[name] {
+			deleteWorkflowSeries(prometheus.Labels{"github_repo": fullName, "workflow_name": name})
+		}
+	}
+	s.names = names
 	return nil
 }
 
