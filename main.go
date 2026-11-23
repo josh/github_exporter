@@ -28,7 +28,7 @@ import (
 
 // constants settable at build time
 var (
-	Version = "1.4.6"
+	Version = "1.4.7"
 )
 
 var (
